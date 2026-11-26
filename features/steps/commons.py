@@ -1,7 +1,6 @@
 # pylint: disable=missing-module-docstring,missing-function-docstring,not-callable
 
 import json
-import time
 from pathlib import Path
 
 from behave import given, then, when
@@ -36,14 +35,6 @@ def step_given_request_for_hello(context):
 def step_when_we_process_the_request(context):
 	context.response = context.client.get(context.request_path)
 	context.response_text = context.response.get_data(as_text=True)
-
-	# Action flow schedules async work; wait briefly so assertions can observe side effects.
-	send_mock = getattr(context, "send_mock", None)
-	if send_mock is not None:
-		for _ in range(20):
-			if send_mock.await_count > 0:
-				break
-			time.sleep(0.05)
 
 
 @then('text returned should contain "{expected_text}"')

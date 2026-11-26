@@ -19,7 +19,6 @@ def before_all(context):
 
 	os.environ["RUPERT_ACTIONS_DIR"] = str(actions_dir)
 	os.environ["RUPERT_CONFIG_JSON"] = str(config_path)
-	os.environ.pop("RUPERT_TESTING", None)
 
 	if module_name in sys.modules:
 		app_module = importlib.reload(sys.modules[module_name])

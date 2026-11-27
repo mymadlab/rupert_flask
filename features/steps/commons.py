@@ -65,3 +65,24 @@ def step_then_json_file_should_be_saved(context):
 	saved_content = json.loads(context.saved_json_path.read_text(encoding="utf-8"))
 	assert saved_content == context.json_payload
 	context.saved_json_path.unlink(missing_ok=True)
+
+
+@given("a request for /missing")
+def step_given_request_for_missing(context):
+	context.request_path = "/missing"
+
+
+@then('the Flask access log should contain "{expected_text}"')
+def step_then_access_log_should_contain(context, expected_text):
+	log_config = context.app_module.access_logger.config
+	log_path = Path(log_config["log_file"])
+	log_text = log_path.read_text(encoding="utf-8")
+	assert expected_text in log_text
+
+
+@then('the Flask error log should contain "{expected_text}"')
+def step_then_error_log_should_contain(context, expected_text):
+	log_config = context.app_module.error_logger.config
+	log_path = Path(log_config["log_file"])
+	log_text = log_path.read_text(encoding="utf-8")
+	assert expected_text in log_text

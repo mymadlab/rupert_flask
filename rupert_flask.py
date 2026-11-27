@@ -2,11 +2,13 @@
 
 # pylint: disable=global-statement
 
+import atexit
 import json
-import logging
 import os
 import re
 import tempfile
+import time
+import traceback
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -17,15 +19,49 @@ except ImportError:
 	fcntl = None
 
 from beartype import beartype
-from flask import Flask, Response
-from rupert_prosumer import RupertProsumer
+from flask import Flask, Response, g, request
+from flask.signals import got_request_exception
+from rupert_prosumer import RupertLogger, RupertProsumer
 
 
-LOGGER = logging.getLogger(__name__)
 VALID_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 
 actions_dir: Path
 prosumer: RupertProsumer
+error_logger: RupertLogger
+access_logger: RupertLogger
+
+
+def _logger_config(filename: str, level: str) -> dict:
+	"""Build an isolated RupertLogger config from the shared prosumer logging settings."""
+	base = dict(prosumer.config.get("logging", {}))
+	base["level"] = level
+	base["rotation"] = base.get("rotation")
+	base["retention"] = base.get("retention")
+	log_directory = base.get("log_directory")
+	if log_directory:
+		base["log_file"] = str(Path(log_directory).expanduser() / filename)
+	else:
+		base_log_file = base.get("log_file")
+		if base_log_file:
+			base["log_file"] = str(
+				Path(base_log_file).expanduser().with_name(filename)
+			)
+		else:
+			base["log_file"] = filename
+	return base
+
+
+def _close_loggers() -> None:
+	"""Close Flask log sinks during process shutdown."""
+	for logger in (globals().get("access_logger"), globals().get("error_logger")):
+		if logger is not None:
+			logger.close()
+
+
+def _log_error(message: str) -> None:
+	"""Write an error through the configured RupertLogger."""
+	error_logger.error(message)
 
 def _require_env_var(name: str) -> str:
 	"""Return the required environment variable value or raise a clear error."""
@@ -194,15 +230,49 @@ def create_app() -> Flask:  # pylint: disable=global-statement
 	"""Create and configure the Flask application."""
 	global actions_dir
 	global prosumer
+	global access_logger
+	global error_logger
 
 	actions_dir = Path(_require_env_var("RUPERT_ACTIONS_DIR")).expanduser().resolve()
 	config_json = _require_env_var("RUPERT_CONFIG_JSON")
 	prosumer = RupertProsumer(config_json)
+	error_logger = RupertLogger(_logger_config("rupert-flask.error.log", "ERROR"))
+	access_logger = RupertLogger(_logger_config("rupert-flask.access.log", "INFO"))
 
 	flask_app = Flask(__name__)
+
+	@flask_app.before_request
+	def start_access_timer() -> None:
+		g.rupert_request_started = time.perf_counter()
+
+	@flask_app.after_request
+	def log_access(response: Response) -> Response:
+		started = getattr(g, "rupert_request_started", None)
+		duration_ms = 0 if started is None else round((time.perf_counter() - started) * 1000, 3)
+		access_logger.info(
+			f"ACCESS method={request.method} path={request.path} "
+			f"status={response.status_code} remote={request.remote_addr or '-'} "
+			f"duration_ms={duration_ms}"
+		)
+		if response.status_code >= 400:
+			_log_error(
+				f"HTTP_ERROR method={request.method} path={request.path} "
+				f"status={response.status_code}"
+			)
+		return response
+
+	def log_request_exception(_sender, exception=None, **_kwargs) -> None:
+		detail = traceback.format_exc()
+		_log_error(
+			f"UNCAUGHT_EXCEPTION type={type(exception).__name__ if exception is not None else 'Exception'} "
+			f"path={request.path}\n{detail}"
+		)
+
+	got_request_exception.connect(log_request_exception, flask_app)
 	return flask_app
 
 app = create_app()
+atexit.register(_close_loggers)
 
 # Media
 # Static
@@ -231,27 +301,45 @@ async def api_action(action_type: str, name: str) -> Response:
 		profile = json_load(str(profile_path))
 		actions = profile["actions"]
 	except json.JSONDecodeError:
-		LOGGER.exception("Invalid action profile for type=%s name=%s", action_type, name)
+		_log_error(
+			f"INVALID_ACTION_PROFILE type={action_type} name={name}\n"
+			f"{traceback.format_exc()}"
+		)
 		return Response("Invalid action profile", mimetype="text/plain", status=500)
 	except ValueError:
-		LOGGER.exception("Invalid action profile for type=%s name=%s", action_type, name)
+		_log_error(
+			f"INVALID_ACTION_PROFILE type={action_type} name={name}\n"
+			f"{traceback.format_exc()}"
+		)
 		return Response("Invalid action profile", mimetype="text/plain", status=400)
 	except FileNotFoundError:
 		return Response("Action profile not found", mimetype="text/plain", status=404)
 	except (KeyError, TypeError):
-		LOGGER.exception("Invalid action profile for type=%s name=%s", action_type, name)
+		_log_error(
+			f"INVALID_ACTION_PROFILE type={action_type} name={name}\n"
+			f"{traceback.format_exc()}"
+		)
 		return Response("Invalid action profile", mimetype="text/plain", status=500)
 
 	try:
 		await run_actions(actions)
 	except (ValueError, KeyError, TypeError):
-		LOGGER.exception("Invalid action execution for type=%s name=%s", action_type, name)
+		_log_error(
+			f"INVALID_ACTION_EXECUTION type={action_type} name={name}\n"
+			f"{traceback.format_exc()}"
+		)
 		return Response("Invalid action payload", mimetype="text/plain", status=400)
 	except OSError:
-		LOGGER.exception("Action resource unavailable for type=%s name=%s", action_type, name)
+		_log_error(
+			f"ACTION_RESOURCE_UNAVAILABLE type={action_type} name={name}\n"
+			f"{traceback.format_exc()}"
+		)
 		return Response("Action resource unavailable", mimetype="text/plain", status=503)
 	except Exception:  # pylint: disable=broad-exception-caught
-		LOGGER.exception("Action execution failed for type=%s name=%s", action_type, name)
+		_log_error(
+			f"ACTION_EXECUTION_FAILED type={action_type} name={name}\n"
+			f"{traceback.format_exc()}"
+		)
 		return Response("Action execution failed", mimetype="text/plain", status=500)
 	return Response(
 		f"Running action of Type: {action_type} Name: {name}",

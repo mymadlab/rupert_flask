@@ -21,7 +21,8 @@ except ImportError:
 from beartype import beartype
 from flask import Flask, Response, g, request
 from flask.signals import got_request_exception
-from rupert_prosumer import RupertLogger, RupertProsumer
+from rupert_logger import RupertLogger
+from rupert_prosumer import RupertProsumer
 
 
 VALID_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
